@@ -1,6 +1,7 @@
 import heapq
 import random
 from typing import Dict, Set, Tuple, List, Callable
+from enum import Enum, auto
 
 # 实现要点
 # - 路由遵循 TACOS 的思想：时间展开网络（TEN）按事件时间推进，逐跳匹配链路与分块。
@@ -15,7 +16,7 @@ from typing import Dict, Set, Tuple, List, Callable
 #   - schedule(new_event_time) : 将未来的事件时刻加入队列，防重复。
 #   - pop() : 弹出最早事件时刻并更新当前时间。
 #   - empty() : 队列是否为空。
-# - 时间单位：皮秒 ps 。与拓扑的链路延迟统一单位，便于“事件完成 → 链路变为可用”的判定。
+# - 时间单位：毫秒 ms 。与拓扑的链路延迟统一单位，便于“事件完成 → 链路变为可用”的判定。
 # ------------------------------
 class EventQueue:
     Time = float  # ms
@@ -52,7 +53,7 @@ class EventQueue:
 # ------------------------------
 # Topology
 # - Topology 作用：描述 NPU 数量、连接关系、延迟与带宽，并在设置分块大小后计算每条链路的传输延迟。
-# - 模型：alpha-beta（线性延迟）模型， delay = latency + (chunk_size / bandwidth) ，其中 latency 为纳秒 ns ， bandwidth 为 GB/s ，转换为 ps 存储。
+# - 模型：alpha-beta（线性延迟）模型， delay = latency + (chunk_size / bandwidth) ，其中 latency 原始单位为纳秒 (ns)，代码中会转换为毫秒 (ms)，bandwidth 为 GB/s，最终以 ms 存储。
 # - 关键方法：
 # - connect(src, dest, latency, bandwidth, bidirectional) : 建立单向或双向链路。
 # - set_chunk_size(chunk_size) : 设置分块大小并计算每条链路的 link_delay ，同时收集不同延迟集合，用于事件调度。
@@ -61,7 +62,7 @@ class EventQueue:
 class Topology:
     Time = float     # ms
     NpuID = int
-    Latency = float  # ns
+    Latency = float  # ns (will be converted to ms)
     Bandwidth = float # GB/s
     ChunkSize = int  # B
 
@@ -433,6 +434,11 @@ class SynthesisResult:
     def get_ingress_link_info(self, src: NpuID, dest: NpuID) -> List[ChunkID]:
         return self.npu_results[dest].get_ingress_link_info(src)
 
+
+
+class SchedulePolicy(Enum):
+    DETERMINISTIC = auto()
+    RANDOM = auto()
 # - 作用：实现 TACOS 的“事件驱动逐跳传输”路由求解，不直接计算全局路径，而是在每个事件时刻尽可能多地匹配合法的“链路-分块”对，逐步满足 postcondition 。
 # - 初始化：
 # - 设置 chunk_size ，获取 distinct_link_delays ，并据此将“下一个可能完成的事件时刻”加入事件队列。
@@ -453,11 +459,13 @@ class Synthesizer:
     ChunkSize = Topology.ChunkSize
     CollectiveCondition = Dict[NpuID, Set[ChunkID]]
 
-    def __init__(self, topology: Topology, collective: Collective, verbose: bool=False) -> None:
+    def __init__(self, topology: Topology, collective: Collective, verbose: bool=False, schedule_policy=SchedulePolicy.DETERMINISTIC,random_seed=42) -> None:
         self.topology = topology
         self.collective = collective
         self.verbose = verbose
-
+        self.schedule_policy = schedule_policy
+        self.random = random.Random(random_seed)
+        
         self.event_queue = EventQueue()
         self.current_time = self.event_queue.get_current_time()
 
@@ -712,18 +720,67 @@ class Synthesizer:
         return matched_any
 
     def _select_postcondition(self, current_post: CollectiveCondition) -> Tuple[NpuID, ChunkID]:
-        assert len(current_post) > 0
-        # 确定性贪心：选最小 dest 和最小 chunk
-        dest = min(current_post.keys())
-        chunk = min(current_post[dest])
-        current_post[dest].remove(chunk)
-        if len(current_post[dest]) == 0:
-            del current_post[dest]
+        # assert len(current_post) > 0
+        # # 确定性贪心：选最小 dest 和最小 chunk
+        # dest = min(current_post.keys())
+        # chunk = min(current_post[dest])
+        # current_post[dest].remove(chunk)
+        # if len(current_post[dest]) == 0:
+        #     del current_post[dest]
+        # return dest, chunk
+        if self.schedule_policy == SchedulePolicy.RANDOM:
+            return self._select_postcondition_random(postcondition)
+        else:
+            return self._select_postcondition_deterministic(postcondition)
+
+    def _select_postcondition_random(self, postcondition):
+        assert postcondition
+
+        # 随机选 dest
+        dest = self.random.choice(list(postcondition.keys()))
+        chunks = postcondition[dest]
+        # 随机选 chunk
+        chunk = self.random.choice(list(chunks))
+
+        # 状态更新
+        chunks.remove(chunk)
+        if not chunks:
+            del postcondition[dest]
+
+        return dest, chunk
+
+    def _select_postcondition_deterministic(self, postcondition):
+        assert postcondition
+
+        dest = min(postcondition.keys())
+        chunks = postcondition[dest]
+
+        chunk = min(chunks)
+
+        chunks.remove(chunk)
+        if not chunks:
+            del postcondition[dest]
+
         return dest, chunk
 
     def _select_source_npu(self, candidate_sources: Set[NpuID]) -> NpuID:
         # 确定性贪心：选最小 src
+        # return min(candidate_sources)
+        if self.schedule_policy == SchedulePolicy.RANDOM:
+            return self._select_source_npu_random(candidate_sources)
+        else:
+            return self._select_source_npu_deterministic(candidate_sources)
+
+    def _select_source_npu_random(self, candidate_sources):
+        assert candidate_sources
+        if len(candidate_sources) == 1:
+            return next(iter(candidate_sources))
+        return self.random.choice(list(candidate_sources))
+
+    def _select_source_npu_deterministic(self, candidate_sources):
+        assert candidate_sources
         return min(candidate_sources)
+
 
     def _check_candidate_source_npus(self, chunk, precondition, source_npus):
         """Return subset of source_npus that actually hold the chunk according to precondition."""
@@ -763,16 +820,18 @@ class AllReduceOutput:
 # - 阶段 1：Reduce-Scatter（RS）路由合成。每个切片 seg 的数据从所有源发到 dest = seg ，通信完成后在目的 NPU上执行规约操作（默认 sum ）。
 # - 阶段 2：AllGather（AG）路由合成。每个 NPU 作为源只持有一个“已规约好的切片”，将其分发给其它所有 NPU。
 # - 输出：
-# - rs_time_ps / ag_time_ps / total_time_ps : 两阶段及总时间（ps）。
+# - rs_time_ms / ag_time_ms / total_time_ms : 两阶段及总时间（ms）。
 # - reduced_segments : 按目标索引排列的规约结果（长度为 N）。
 # - final_per_npu : AllGather 完成后每个 NPU 持有全部规约片段的拷贝。
 # - 规约函数：
 # - 参数 reduce_op 可自定义（默认 sum ）。在 RS 阶段的目的 NPU上完成规约；示例中是标量求和。
 class AllReduceOrchestrator:
-    def __init__(self, topology: Topology, chunk_size: int, verbose: bool=False) -> None:
+    def __init__(self, topology: Topology, chunk_size: int, verbose: bool=False, schedule_policy: SchedulePolicy=SchedulePolicy.DETERMINISTIC,random_seed=42) -> None:
         self.topology = topology
         self.chunk_size = chunk_size
         self.verbose = verbose
+        self.schedule_policy = schedule_policy
+        self.random_seed = random_seed
 
     def run(self, payloads: List[List[int]], reduce_op: Callable[[List[int]], int]=sum) -> AllReduceOutput:
         npus_count = self.topology.get_npus_count()
@@ -785,7 +844,7 @@ class AllReduceOrchestrator:
             print("[Orchestrator] RS phase begin")
 
         rs_collective = ReduceScatter(npus_count, self.chunk_size, segments_per_npu=npus_count)
-        rs_synth = Synthesizer(self.topology, rs_collective, verbose=self.verbose)
+        rs_synth = Synthesizer(self.topology, rs_collective, verbose=self.verbose,schedule_policy=SchedulePolicy.DETERMINISTIC,random_seed=42)
         rs_result = rs_synth.synthesize()
         rs_time_ms = rs_result.get_collective_time()
 
@@ -801,7 +860,7 @@ class AllReduceOrchestrator:
             print("[Orchestrator] AG phase begin")
 
         ag_collective = AllGather(npus_count, self.chunk_size, init_chunks_per_npu=1)
-        ag_synth = Synthesizer(self.topology, ag_collective, verbose=self.verbose)
+        ag_synth = Synthesizer(self.topology, ag_collective, verbose=self.verbose,schedule_policy=SchedulePolicy.DETERMINISTIC,random_seed=42)
         ag_result = ag_synth.synthesize()
         ag_time_ms = ag_result.get_collective_time()
 
@@ -906,26 +965,52 @@ def allreduce_on_8node_L_mesh():
     for i, row in enumerate(payloads):
         print(f"  src {i}: {row}")
 
-    orchestrator = AllReduceOrchestrator(topo, chunk_size, verbose=True)
-    out = orchestrator.run(payloads)
+    for policy in [SchedulePolicy.DETERMINISTIC, SchedulePolicy.RANDOM]:
+        orch = AllReduceOrchestrator(
+            topo,
+            chunk_size,
+            schedule_policy=policy,
+            verbose=True,
+            random_seed=42
+        )
+        out = orch.run(payloads)
+        print(f"\n{orch.schedule_policy}[Results]")
+        print(f"- RS time: {out.rs_time_ms} ms")
+        print(f"- AG time: {out.ag_time_ms} ms")
+        print(f"- Total time: {out.total_time_ms} ms")
+        print(f"- Reduced segments: {out.reduced_segments}")
 
-    print("\n[Results]")
-    print(f"- RS time: {out.rs_time_ms} ms")
-    print(f"- AG time: {out.ag_time_ms} ms")
-    print(f"- Total time: {out.total_time_ms} ms")
-    print(f"- Reduced segments: {out.reduced_segments}")
+        print("- Final per NPU after AllGather:")
+        for nid, data in enumerate(out.final_per_npu):
+            print(f"  NPU {nid}: {data}")
 
-    print("- Final per NPU after AllGather:")
-    for nid, data in enumerate(out.final_per_npu):
-        print(f"  NPU {nid}: {data}")
+        # 正确性验证：reduced_segments[seg] = sum(payloads[src][seg])
+        expected = [sum(payloads[src][seg] for src in range(npus)) for seg in range(npus)]
+        assert out.reduced_segments == expected, "Reduced result mismatch!"
+        for row in out.final_per_npu:
+            assert row == expected, "AllGather mismatch!"
 
-    # 正确性验证：reduced_segments[seg] = sum(payloads[src][seg])
-    expected = [sum(payloads[src][seg] for src in range(npus)) for seg in range(npus)]
-    assert out.reduced_segments == expected, "Reduced result mismatch!"
-    for row in out.final_per_npu:
-        assert row == expected, "AllGather mismatch!"
+        print("\nAll checks passed for 8-node test.")
+    # orchestrator = AllReduceOrchestrator(topo, chunk_size, verbose=True)
+    # out = orchestrator.run(payloads)
 
-    print("\nAll checks passed for 8-node test.")
+    # print("\n[Results]")
+    # print(f"- RS time: {out.rs_time_ms} ms")
+    # print(f"- AG time: {out.ag_time_ms} ms")
+    # print(f"- Total time: {out.total_time_ms} ms")
+    # print(f"- Reduced segments: {out.reduced_segments}")
+
+    # print("- Final per NPU after AllGather:")
+    # for nid, data in enumerate(out.final_per_npu):
+    #     print(f"  NPU {nid}: {data}")
+
+    # # 正确性验证：reduced_segments[seg] = sum(payloads[src][seg])
+    # expected = [sum(payloads[src][seg] for src in range(npus)) for seg in range(npus)]
+    # assert out.reduced_segments == expected, "Reduced result mismatch!"
+    # for row in out.final_per_npu:
+    #     assert row == expected, "AllGather mismatch!"
+
+    # print("\nAll checks passed for 8-node test.")
 
 def allreduce_on_4x2_mesh() -> None:
     print("[AllReduce Test on 4x2 Mesh]")
